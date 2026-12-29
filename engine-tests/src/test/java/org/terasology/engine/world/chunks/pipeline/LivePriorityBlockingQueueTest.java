@@ -120,6 +120,8 @@ public class LivePriorityBlockingQueueTest {
 
             Set<String> produced = ConcurrentHashMap.newKeySet();
             Set<String> consumed = ConcurrentHashMap.newKeySet();
+            // The set hides an item that is delivered twice, so deliveries are counted separately.
+            AtomicInteger deliveries = new AtomicInteger();
 
             // 4 producers
             for (int p = 0; p < numProducers; p++) {
@@ -144,10 +146,11 @@ public class LivePriorityBlockingQueueTest {
                 executor.submit(() -> {
                     try {
                         startLatch.await();
-                        while (consumed.size() < totalItems) {
+                        while (deliveries.get() < totalItems) {
                             PositionItem item = queue.poll(50, TimeUnit.MILLISECONDS);
                             if (item != null) {
                                 consumed.add(item.name);
+                                deliveries.incrementAndGet();
                             }
                         }
                     } catch (InterruptedException ignored) {
@@ -161,8 +164,9 @@ public class LivePriorityBlockingQueueTest {
             assertTrue(doneLatch.await(10, TimeUnit.SECONDS), "Concurrent test should finish within 10 seconds");
 
             assertEquals(totalItems, produced.size(), "All items must be produced");
-            assertEquals(totalItems, consumed.size(), "All items must be consumed with no duplicates");
+            assertEquals(totalItems, deliveries.get(), "Every item must be delivered exactly once");
             assertEquals(produced, consumed, "Consumed items must match produced items");
+            assertTrue(queue.isEmpty(), "Nothing may be left in the queue");
         } finally {
             executor.shutdownNow();
         }
