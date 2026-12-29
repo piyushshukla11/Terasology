@@ -63,8 +63,9 @@ public class ChunkProcessingPipeline {
     /**
      * Low-order bits reserved in the live priority score for intra-distance stage completion order
      * ({@code score = (min(dist, MAX_ENCODED_DISTANCE) << STAGE_BITS) | stagePenalty}).
-     * Supports up to {@link #MAX_STAGE_PENALTY} (15) post-generation stages plus the initial
-     * generator task; guarded by {@link #addStage(ChunkTaskProvider)}.
+     * Penalties are capped at {@link #MAX_STAGE_PENALTY} (15). A pipeline with more stages than that still
+     * works, but its earliest stages and the generator task share the highest penalty, so they run in FIFO
+     * order among themselves at equal distance.
      */
     private static final int STAGE_BITS = 4;
     private static final int MAX_STAGE_PENALTY = (1 << STAGE_BITS) - 1;
@@ -91,6 +92,13 @@ public class ChunkProcessingPipeline {
 
     /**
      * Create ChunkProcessingPipeline.
+     * <p>
+     * At equal priority, tasks further along the pipeline run before new ones start, whichever kind of comparator is
+     * given. A comparator that also implements {@link TaskDistanceScorer} is preferred: each pick then scores every
+     * queued task once, against one snapshot of the relevance centers. A plain comparator is called while the queue is
+     * being scanned, so if it reads a moving position, one pick may compare tasks against different positions.
+     *
+     * @param comparable orders the tasks, smallest first
      */
     public ChunkProcessingPipeline(int chunkThreads, Function<Vector3ic, Chunk> chunkProvider, Comparator<Future<Chunk>> comparable) {
         this.chunkProvider = chunkProvider;
@@ -123,7 +131,7 @@ public class ChunkProcessingPipeline {
             };
             workQueue = new LivePriorityBlockingQueue<>(800, scanScorerFactory);
         } else {
-            workQueue = new LivePriorityBlockingQueue<>(800, comparable);
+            workQueue = new LivePriorityBlockingQueue<>(800, withStagePenalty(comparable));
         }
 
         int taskThreads = (chunkThreads == 0) ? DEFAULT_TASK_THREADS : chunkThreads;
@@ -144,6 +152,20 @@ public class ChunkProcessingPipeline {
     }
 
     /**
+     * Breaks ties of a plain comparator by stage penalty, as the {@link TaskDistanceScorer} path does.
+     * Only {@link ChunkExecutorCompletionService} submits to the executor, so every queued task is a PositionFuture.
+     */
+    @SuppressWarnings("unchecked")
+    private static Comparator<Runnable> withStagePenalty(Comparator<Future<Chunk>> comparator) {
+        return (r1, r2) -> {
+            PositionFuture<Chunk> f1 = (PositionFuture<Chunk>) r1;
+            PositionFuture<Chunk> f2 = (PositionFuture<Chunk>) r2;
+            int result = comparator.compare(f1, f2);
+            return result != 0 ? result : Integer.compare(f1.getStagePenalty(), f2.getStagePenalty());
+        };
+    }
+
+    /**
      * Reactor thread. Handles all ChunkTask dependency logic and running.
      */
     private void chunkTaskHandler() {
@@ -159,7 +181,9 @@ public class ChunkProcessingPipeline {
                 }
                 consecutiveIdlePolls = 0;
                 ChunkProcessingInfo chunkProcessingInfo = chunkProcessingInfoMap.get(future.getPosition());
-                if (chunkProcessingInfo == null) {
+                // A cancelled task is delivered here too. Its position may have been requested again since, and then
+                // the info belongs to the new request, whose state must not be reset by the old task.
+                if (chunkProcessingInfo == null || future.isCancelled()) {
                     continue; // chunk processing was cancelled.
                 }
                 onStageDone(future, chunkProcessingInfo);
@@ -342,8 +366,6 @@ logger.error("ChunkTask at position {} and stage [{}] catch error: ", chunkProce
      * @return self for Fluent api.
      */
     public ChunkProcessingPipeline addStage(ChunkTaskProvider stage) {
-        Preconditions.checkState(stages.size() < MAX_STAGE_PENALTY,
-                "ChunkProcessingPipeline supports at most %s post-generation stages", MAX_STAGE_PENALTY);
         stages.add(stage);
         return this;
     }
@@ -411,6 +433,9 @@ logger.error("ChunkTask at position {} and stage [{}] catch error: ", chunkProce
         Future<Chunk> currentFuture = removed.getCurrentFuture();
         if (currentFuture != null) {
             currentFuture.cancel(true);
+            // Cancelling doesn't take the task out of the executor's queue. Left there, it would be scored on every
+            // pick and keep its chunks in memory until a worker reached it.
+            executor.remove((PositionFuture<Chunk>) currentFuture);
         }
 
         Chunk chunk = removed.getChunk();

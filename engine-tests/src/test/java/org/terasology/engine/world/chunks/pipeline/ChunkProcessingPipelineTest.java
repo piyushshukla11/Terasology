@@ -45,7 +45,6 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @TestInstance(TestInstance.Lifecycle.PER_METHOD)
@@ -355,41 +354,105 @@ class ChunkProcessingPipelineTest extends TerasologyTestingEnvironment {
     }
 
     @Test
-    void testCancelRemovesTaskFromQueue() {
-        Comparator<Future<Chunk>> comparator = (f1, f2) -> 0;
-
-        pipeline = new ChunkProcessingPipeline(1, (p) -> null, comparator);
+    void testCancelRemovesTaskFromQueue() throws InterruptedException {
+        pipeline = new ChunkProcessingPipeline(1, (p) -> null, (f1, f2) -> 0);
         pipeline.addStage(ChunkTaskProvider.create("pass-through", (c) -> c));
 
-        CountDownLatch workerBlocker = new CountDownLatch(1);
-        Vector3i blockingPos = new Vector3i(999, 999, 999);
-        pipeline.invokeGeneratorTask(blockingPos, () -> {
-            try {
-                workerBlocker.await(5, TimeUnit.SECONDS);
-            } catch (InterruptedException ignored) {
-            }
-            return createChunkAt(blockingPos);
-        });
+        CountDownLatch workerRelease = occupyWorker(new Vector3i(999, 999, 999));
 
         Vector3i queuedPos = new Vector3i(1, 0, 0);
         Future<Chunk> queuedFuture = pipeline.invokeGeneratorTask(queuedPos, () -> createChunkAt(queuedPos));
-
         assertTrue(pipeline.isPositionProcessing(queuedPos), "Position should be processing");
+        assertEquals(1, pipeline.getQueuedTaskCount(), "The task should be waiting for the busy worker");
 
-        // Stop processing at queuedPos (cancels and removes)
         pipeline.stopProcessingAt(queuedPos);
 
         assertFalse(pipeline.isPositionProcessing(queuedPos), "Position should no longer be processing");
         assertTrue(queuedFuture.isCancelled(), "Future must be cancelled");
+        assertEquals(0, pipeline.getQueuedTaskCount(), "A cancelled task must not stay in the queue");
 
-        workerBlocker.countDown();
+        workerRelease.countDown();
+    }
+
+    /**
+     * A cancelled task is still delivered to the reactor. If its position was requested again in the meantime, that late
+     * delivery must not touch the new request, or cancelling the new request would leave its task in the queue.
+     */
+    @Test
+    void testCancelRemovesTaskFromQueueWhenPositionWasRequestedAgain() throws InterruptedException {
+        CountDownLatch reactorBusy = new CountDownLatch(1);
+        CountDownLatch reactorRelease = new CountDownLatch(1);
+        Set<Thread> reactorsBefore = reactorThreads();
+        // The pipeline looks up required chunks on the reactor thread, so this holds the reactor.
+        pipeline = new ChunkProcessingPipeline(1, (p) -> {
+            reactorBusy.countDown();
+            try {
+                reactorRelease.await();
+            } catch (InterruptedException ignored) {
+            }
+            return null;
+        }, (f1, f2) -> 0);
+        Thread reactor = Iterables.getOnlyElement(Sets.difference(reactorThreads(), reactorsBefore));
+        pipeline.addStage(ChunkTaskProvider.createMulti("needs neighbor", (chunks) -> chunks.iterator().next(),
+                (pos) -> Lists.newArrayList(new Vector3i(pos).add(1, 0, 0))));
+
+        Vector3i firstPos = new Vector3i(500, 0, 0);
+        pipeline.invokeGeneratorTask(firstPos, () -> createChunkAt(firstPos));
+        assertTrue(reactorBusy.await(5, TimeUnit.SECONDS), "Reactor should be looking up a required chunk");
+        CountDownLatch workerRelease = occupyWorker(new Vector3i(999, 999, 999));
+
+        // Leave and come back while the reactor is busy, so it sees the cancelled task after the new request exists.
+        Vector3i pos = new Vector3i(1, 0, 0);
+        pipeline.invokeGeneratorTask(pos, () -> createChunkAt(pos));
+        pipeline.stopProcessingAt(pos);
+        pipeline.invokeGeneratorTask(pos, () -> createChunkAt(pos));
+
+        reactorRelease.countDown();
+        // The reactor is in a timed wait again once it has nothing left to handle.
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (reactor.getState() != Thread.State.TIMED_WAITING) {
+            assertTrue(System.nanoTime() < deadlineNanos, "Reactor should become idle");
+            Thread.sleep(5);
+        }
+
+        pipeline.stopProcessingAt(pos);
+        assertEquals(0, pipeline.getQueuedTaskCount(), "The second request's task must be removed as well");
+
+        workerRelease.countDown();
+    }
+
+    /**
+     * Keeps the single worker thread busy, so that everything submitted afterwards stays queued.
+     *
+     * @return count this down to release the worker
+     */
+    private CountDownLatch occupyWorker(Vector3ic position) throws InterruptedException {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        pipeline.invokeGeneratorTask(position, () -> {
+            started.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+            }
+            return createChunkAt(position);
+        });
+        assertTrue(started.await(5, TimeUnit.SECONDS), "Worker thread should start the blocking task");
+        return release;
     }
 
     @Test
     void testStageCompletionPriorityWithinEqualDistance() throws InterruptedException, ExecutionException, TimeoutException {
-        Vector3i origin = new Vector3i(0, 0, 0);
-        ScorerComparator comparator = new ScorerComparator(origin);
+        assertLaterStageRunsFirstAtEqualPriority(new ScorerComparator(new Vector3i(0, 0, 0)));
+    }
 
+    @Test
+    void testStageCompletionPriorityWithPlainComparator() throws InterruptedException, ExecutionException, TimeoutException {
+        assertLaterStageRunsFirstAtEqualPriority((f1, f2) -> 0);
+    }
+
+    private void assertLaterStageRunsFirstAtEqualPriority(Comparator<Future<Chunk>> comparator)
+            throws InterruptedException, ExecutionException, TimeoutException {
         List<String> executionOrder = Collections.synchronizedList(new ArrayList<>());
         CountDownLatch stageADone = new CountDownLatch(1);
 
@@ -511,15 +574,27 @@ class ChunkProcessingPipelineTest extends TerasologyTestingEnvironment {
                 "Integer.MAX_VALUE score must clamp without overflowing negative ahead of nearby tasks");
     }
 
+    /**
+     * The stage penalty only has 16 levels. More stages than that must still all run, in order.
+     */
     @Test
-    void testAddStageEnforcesMaxStageLimit() {
-        pipeline = new ChunkProcessingPipeline(1, (p) -> null, (f1, f2) -> 0);
-        for (int i = 0; i < 15; i++) {
-            pipeline.addStage(ChunkTaskProvider.create("stage-" + i, c -> c));
+    void testMoreStagesThanPenaltyLevelsAllRun() throws InterruptedException, ExecutionException, TimeoutException {
+        pipeline = new ChunkProcessingPipeline(1, (p) -> null, new ScorerComparator(new Vector3i(0, 0, 0)));
+        List<Integer> expected = new ArrayList<>();
+        List<Integer> executed = Collections.synchronizedList(new ArrayList<>());
+        for (int i = 0; i < 20; i++) {
+            int stage = i;
+            expected.add(stage);
+            pipeline.addStage(ChunkTaskProvider.create("stage-" + stage, (Chunk c) -> {
+                executed.add(stage);
+                return c;
+            }));
         }
-        assertThrows(IllegalStateException.class,
-                () -> pipeline.addStage(ChunkTaskProvider.create("stage-15", c -> c)),
-                "Adding more than 15 stages must be rejected rather than silently truncating 4-bit stagePenalty");
+
+        Vector3i pos = new Vector3i(1, 0, 0);
+        pipeline.invokeGeneratorTask(pos, () -> createChunkAt(pos)).get(5, TimeUnit.SECONDS);
+
+        assertEquals(expected, executed);
     }
 
     @AfterEach

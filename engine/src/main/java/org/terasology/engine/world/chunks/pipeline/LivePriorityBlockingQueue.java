@@ -32,10 +32,9 @@ import java.util.function.ToIntFunction;
  * This queue maintains an internal array of queued tasks and selects the minimum element at
  * extraction time ({@link #take()}, {@link #poll()}). When constructed with a per-scan scorer
  * factory (such as a lock-free snapshot from {@link TaskDistanceScorer#snapshot()}), each element's
- * score is evaluated once per scan with zero per-item locking, and scanning exits immediately when
- * an element at score 0 is found. With ~1,200 queued tasks, a full scan without locking takes
- * under 1 ms (or microseconds on early exit). Ties are broken deterministically in FIFO order via
- * insertion sequence numbers.
+ * score is evaluated once per scan with zero per-item locking. Every extraction scans the whole queue,
+ * so its cost grows with the number of queued tasks, and adding a task waits for a scan in progress.
+ * Ties are broken deterministically in FIFO order via insertion sequence numbers.
  *
  * @param <E> the type of elements held in this queue
  */
