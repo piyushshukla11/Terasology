@@ -14,6 +14,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.RunnableFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * A specialised alternative to {@link java.util.concurrent.ExecutorCompletionService},
@@ -53,14 +54,21 @@ public class ChunkExecutorCompletionService implements CompletionService<Chunk> 
      * @return the submitted task.
      */
     public Future<Chunk> submit(Callable<Chunk> callable, Vector3ic position) {
-        return submit(callable, position, 0);
+        return submit(callable, position, 0, task -> { });
     }
 
     /**
      * Submits a chunk task to be executed with an intra-distance stage penalty (0 = highest priority).
+     * @param callable the chunk task to execute.
+     * @param position the position of the chunk.
+     * @param stagePenalty the tie-breaker within equal distance.
+     * @param beforeExecute receives the task before it can start, so the caller knows it before its result arrives.
+     * @return the submitted task.
      */
-    public Future<Chunk> submit(Callable<Chunk> callable, Vector3ic position, int stagePenalty) {
+    public Future<Chunk> submit(Callable<Chunk> callable, Vector3ic position, int stagePenalty,
+                                Consumer<Future<Chunk>> beforeExecute) {
         RunnableFuture<Chunk> task = new ChunkFutureWithCompletion(callable, position, stagePenalty);
+        beforeExecute.accept(task);
         threadPoolExecutor.execute(task);
         return task;
     }

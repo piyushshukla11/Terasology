@@ -19,7 +19,8 @@ public final class ChunkProcessingInfo {
     private Chunk chunk;
     private ChunkTaskProvider chunkTaskProvider;
 
-    private Future<Chunk> currentFuture;
+    /** Written by the thread that submits the task, read by the one that stops it. */
+    private volatile Future<Chunk> currentFuture;
     private org.terasology.engine.world.chunks.pipeline.stages.ChunkTask chunkTask;
 
     public ChunkProcessingInfo(Vector3ic position, SettableFuture<Chunk> externalFuture) {

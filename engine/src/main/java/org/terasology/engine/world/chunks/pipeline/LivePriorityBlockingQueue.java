@@ -224,17 +224,21 @@ public class LivePriorityBlockingQueue<E> extends AbstractQueue<E> implements Bl
         final ReentrantLock queueLock = this.lock;
         queueLock.lock();
         try {
-            if (entries.isEmpty()) {
-                return 0;
+            int n = Math.min(maxElements, entries.size());
+            if (scanScorerFactory == null) {
+                // The comparator's results may change at any time, which sorting doesn't tolerate.
+                for (int i = 0; i < n; i++) {
+                    int bestIndex = findBestIndex();
+                    c.add(entries.get(bestIndex).element);
+                    removeAtSwapLast(bestIndex);
+                }
+                return n;
             }
-            ToIntFunction<E> scanScorer = scanScorerFactory != null ? scanScorerFactory.get() : null;
+            ToIntFunction<E> scanScorer = scanScorerFactory.get();
             entries.sort((a, b) -> {
-                int cmp = scanScorer != null
-                        ? Integer.compare(scanScorer.applyAsInt(a.element), scanScorer.applyAsInt(b.element))
-                        : compare(a.element, b.element);
+                int cmp = Integer.compare(scanScorer.applyAsInt(a.element), scanScorer.applyAsInt(b.element));
                 return cmp != 0 ? cmp : Long.compare(a.sequence, b.sequence);
             });
-            int n = Math.min(maxElements, entries.size());
             for (int i = 0; i < n; i++) {
                 c.add(entries.get(i).element);
             }

@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -181,9 +182,9 @@ public class ChunkProcessingPipeline {
                 }
                 consecutiveIdlePolls = 0;
                 ChunkProcessingInfo chunkProcessingInfo = chunkProcessingInfoMap.get(future.getPosition());
-                // A cancelled task is delivered here too. Its position may have been requested again since, and then
-                // the info belongs to the new request, whose state must not be reset by the old task.
-                if (chunkProcessingInfo == null || future.isCancelled()) {
+                // Tasks of a stopped request are delivered here too, cancelled or finished. The position may have been
+                // requested again since, and then the info belongs to the new request, which must not use the old task.
+                if (chunkProcessingInfo == null || chunkProcessingInfo.getCurrentFuture() != future) {
                     continue; // chunk processing was cancelled.
                 }
                 onStageDone(future, chunkProcessingInfo);
@@ -260,7 +261,7 @@ logger.error("ChunkTask at position {} and stage [{}] catch error: ", chunkProce
             return;
         }
         blockedPositions.remove(info.getPosition());
-        info.setCurrentFuture(runTask(chunkTask, requiredChunks, stagePenaltyFor(info.getChunkTaskProvider())));
+        runTask(info, chunkTask, requiredChunks);
     }
 
     private int stagePenaltyFor(ChunkTaskProvider stageProvider) {
@@ -316,7 +317,7 @@ logger.error("ChunkTask at position {} and stage [{}] catch error: ", chunkProce
         Chunk chunk = info.getChunk();
         ChunkTask passThrough = new SingleChunkTask(
                 (stage == null ? "?" : stage.getName()) + " (skipped)", info.getPosition(), UnaryOperator.identity());
-        info.setCurrentFuture(runTask(passThrough, Collections.singletonList(chunk), stagePenaltyFor(stage)));
+        runTask(info, passThrough, Collections.singletonList(chunk));
     }
 
     private Chunk getChunkBy(ChunkTaskProvider requiredStage, Vector3ic position) {
@@ -334,12 +335,33 @@ logger.error("ChunkTask at position {} and stage [{}] catch error: ", chunkProce
         return chunk;
     }
 
-    private Future<Chunk> runTask(ChunkTask task, List<Chunk> chunks, int stagePenalty) {
-        return chunkProcessor.submit(() -> {
+    private void runTask(ChunkProcessingInfo info, ChunkTask task, List<Chunk> chunks) {
+        submit(info, () -> {
             try (ThreadActivity ignored = ThreadMonitor.startThreadActivity(task.getName())) {
                 return task.apply(chunks);
             }
-        }, task.getPosition(), stagePenalty);
+        }, stagePenaltyFor(info.getChunkTaskProvider()));
+    }
+
+    /**
+     * Queues the next task of a request. The task is stored in the info before it can run, so that the reactor can tell
+     * its result from that of an earlier request for the same position.
+     */
+    private void submit(ChunkProcessingInfo info, Callable<Chunk> task, int stagePenalty) {
+        Future<Chunk> future = chunkProcessor.submit(task, info.getPosition(), stagePenalty, info::setCurrentFuture);
+        // The request may have been stopped just before the task was queued, too early to find it in the queue.
+        if (chunkProcessingInfoMap.get(info.getPosition()) != info) {
+            cancelTask(future);
+        }
+    }
+
+    /**
+     * Cancelling a task doesn't take it out of the executor's queue. Left there, it would be scored on every pick and
+     * keep its chunks in memory until a worker reached it.
+     */
+    private void cancelTask(Future<Chunk> future) {
+        future.cancel(true);
+        executor.remove((PositionFuture<Chunk>) future);
     }
 
     private Thread threadFactory(Runnable runnable) {
@@ -387,8 +409,7 @@ logger.error("ChunkTask at position {} and stage [{}] catch error: ", chunkProce
             SettableFuture<Chunk> exitFuture = SettableFuture.create();
             chunkProcessingInfo = new ChunkProcessingInfo(position, exitFuture);
             chunkProcessingInfoMap.put(position, chunkProcessingInfo);
-            chunkProcessingInfo.setCurrentFuture(
-                    chunkProcessor.submit(generatorTask::get, position, Math.min(MAX_STAGE_PENALTY, stages.size())));
+            submit(chunkProcessingInfo, generatorTask::get, Math.min(MAX_STAGE_PENALTY, stages.size()));
             return exitFuture;
         }
     }
@@ -432,10 +453,7 @@ logger.error("ChunkTask at position {} and stage [{}] catch error: ", chunkProce
 
         Future<Chunk> currentFuture = removed.getCurrentFuture();
         if (currentFuture != null) {
-            currentFuture.cancel(true);
-            // Cancelling doesn't take the task out of the executor's queue. Left there, it would be scored on every
-            // pick and keep its chunks in memory until a worker reached it.
-            executor.remove((PositionFuture<Chunk>) currentFuture);
+            cancelTask(currentFuture);
         }
 
         Chunk chunk = removed.getChunk();

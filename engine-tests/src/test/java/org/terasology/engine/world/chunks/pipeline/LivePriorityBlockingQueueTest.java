@@ -8,14 +8,18 @@ import org.joml.Vector3ic;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
@@ -365,6 +369,29 @@ public class LivePriorityBlockingQueueTest {
         assertEquals(List.of(exactCenter, tie1, tie2), drained);
         assertEquals(1, queue.size());
         assertEquals(origin, queue.poll());
+    }
+
+    /**
+     * Sorting with a comparator whose results change halfway throws "Comparison method violates its general contract!".
+     */
+    @Test
+    public void testDrainToWhileCenterMoves() {
+        AtomicInteger comparisons = new AtomicInteger();
+        LivePriorityBlockingQueue<Integer> queue = new LivePriorityBlockingQueue<>(128, (Comparator<Integer>) (a, b) -> {
+            int center = comparisons.getAndIncrement() < 24 ? 0 : 127;
+            return Integer.compare(Math.abs(a - center), Math.abs(b - center));
+        });
+        List<Integer> items = new ArrayList<>();
+        for (int i = 0; i < 128; i++) {
+            items.add(i);
+        }
+        Collections.shuffle(items, new Random(0));
+        queue.addAll(items);
+
+        List<Integer> drained = new ArrayList<>();
+        assertEquals(128, queue.drainTo(drained));
+        assertEquals(new HashSet<>(items), new HashSet<>(drained));
+        assertTrue(queue.isEmpty());
     }
 
     private static class PositionItem {
